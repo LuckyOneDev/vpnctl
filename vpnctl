@@ -620,6 +620,105 @@ def cmd_watch(args) -> int:
 
 
 # --- CLI ---------------------------------------------------------------------
+
+def _provision():
+    """Import the provisioning module only when it is actually needed.
+
+    Keeping it out of the import path means a mistake there cannot break
+    `status`, `watch`, `link` or the systemd timers.
+    """
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import vpnctl_provision as p
+    return p
+
+
+def cmd_init(args) -> int:
+    p = _provision()
+    if args.role == "entry":
+        if not args.domain or not args.hop_token:
+            raise SystemExit("entry init needs --domain and --hop-token")
+        return p.init_entry(args)
+    if not args.sni or not args.entry_ip:
+        raise SystemExit("exit init needs --sni and --entry-ip")
+    return p.init_exit(args)
+
+
+def cmd_hop(args) -> int:
+    p = _provision()
+    if getattr(args, "name_opt", None):
+        args.name = args.name_opt
+    if args.action == "apply" and not args.token and args.name:
+        args.token = args.name          # `hop apply <token>` parses as the positional
+    return {
+        "show": p.hop_show, "list": p.hop_list, "add-entry": p.hop_add_entry,
+        "revoke": p.hop_revoke, "apply": p.hop_apply,
+    }[args.action](args)
+
+
+def cmd_admin(args) -> int:
+    """Numbered menu that re-uses the CLI itself - no second implementation."""
+    entry_only = [
+        ("clients: list", ["link", "list"]),
+        ("clients: show link", ["link", "show", "{name}"]),
+        ("clients: QR", ["link", "qr", "{name}"]),
+        ("clients: add", ["link", "add", "{name}", "--apply"]),
+        ("clients: delete", ["link", "del", "{name}", "--apply"]),
+        ("rotate exit node", ["rotate-exit", "{ip}", "--apply"]),
+        ("hop token of this entry", ["hop", "apply", "{token}", "--apply"]),
+        ("refresh blocklist (geoip)", ["geo", "update", "--apply"]),
+        ("check for a newer Xray core", ["core", "check"]),
+        ("apply Xray core update", ["core", "apply"]),
+    ]
+    exit_only = [
+        ("entries: list hop clients", ["hop", "list"]),
+        ("entries: print token", ["hop", "show", "--name", "{name}"]),
+        ("entries: add one", ["hop", "add-entry", "{name}", "--apply"]),
+        ("entries: revoke one", ["hop", "revoke", "{name}", "--apply"]),
+    ]
+    common = [
+        ("status", ["status"]),
+        ("run health checks now", ["watch"]),
+        ("update vpnctl itself", ["self-update", "--apply"]),
+    ]
+    actions = common + (entry_only if role() == "entry" else exit_only)
+    while True:
+        say(f"vpnctl {VERSION} - {role()} - admin")
+        for i, (label, _) in enumerate(actions, 1):
+            say(f"  {i:2d}) {label}")
+        say("   0) quit")
+        try:
+            choice = input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            say()
+            return 0
+        if choice in ("0", "q", ""):
+            return 0
+        if not choice.isdigit() or not 1 <= int(choice) <= len(actions):
+            say("  ?")
+            continue
+        label, template = actions[int(choice) - 1]
+        argv = []
+        for token in template:
+            if token in ("{name}", "{ip}", "{token}"):
+                prompt = {"{name}": "client/entry name", "{ip}": "new exit IP",
+                          "{token}": "hop token"}[token]
+                value = input(f"  {prompt}: ").strip()
+                if not value:
+                    break
+                argv.append(value)
+            else:
+                argv.append(token)
+        else:
+            say("")
+            try:
+                main(argv)
+            except SystemExit as exc:
+                say(f"  (exited {exc.code})")
+            say("")
+            continue
+        say("  cancelled")
+
+
 def main(argv: list[str]) -> int:
     formatter = argparse.RawDescriptionHelpFormatter
     p = argparse.ArgumentParser(
@@ -709,6 +808,65 @@ examples
     core.add_argument("action", choices=["check", "apply", "exit-apply"],
                       help="check | apply | exit-apply (internal)")
     core.set_defaults(func=cmd_core)
+
+    ini = sub.add_parser(
+        "init", help="provision a node from scratch (entry or exit)",
+        formatter_class=formatter,
+        description="Build this node: packages, xray, geo data, decoy site, nginx\n"
+                    "vhost, Let's Encrypt certificate, xray config, service, firewall,\n"
+                    "sysctls. Idempotent and dry-run by default; refuses to overwrite a\n"
+                    "working installation without --force. DNS must already point here.",
+        epilog="""\
+examples
+  # exit node first - it prints a hop token
+  vpnctl init --role exit --sni nl.example.com --entry-ip 203.0.113.7 --apply
+
+  # then the entry, pasting the token
+  vpnctl init --role entry --domain ru.example.com --hop-token '<TOKEN>' --apply
+""")
+    ini.add_argument("--role", choices=["entry", "exit"], required=True)
+    ini.add_argument("--domain", help="entry only: client-facing hostname (A record here)")
+    ini.add_argument("--hop-token", dest="hop_token", help="entry only: token printed by the exit")
+    ini.add_argument("--sni", help="exit only: hostname the hop's REALITY presents")
+    ini.add_argument("--entry-ip", dest="entry_ip", help="exit only: entry address allowed on the hop port")
+    ini.add_argument("--entry-name", dest="entry_name", default="entry",
+                     help="exit only: label for this entry's hop credentials")
+    ini.add_argument("--hop-port", dest="hop_port", type=int, default=24443)
+    ini.add_argument("--email", default="", help="ACME account e-mail (optional)")
+    ini.add_argument("--force", action="store_true", help="replace an existing installation")
+    ini.add_argument("--apply", action="store_true", help="actually write (default: dry-run)")
+    ini.set_defaults(func=cmd_init)
+
+    hp = sub.add_parser(
+        "hop", help="hop credentials for one or more entry nodes",
+        formatter_class=formatter,
+        description="On the exit: show/list/add/revoke per-entry credentials and print the\n"
+                    "token to paste on an entry. On an entry: apply a token without a\n"
+                    "full re-init.",
+        epilog="""\
+examples (exit)
+  vpnctl hop list
+  vpnctl hop show --name entry
+  vpnctl hop add-entry ru2 --ip 203.0.113.7 --apply
+  vpnctl hop revoke ru2 --apply
+
+examples (entry)
+  vpnctl hop apply '<TOKEN>' --apply
+""")
+    hp.add_argument("action", choices=["show", "list", "add-entry", "revoke", "apply"])
+    hp.add_argument("name", nargs="?", help="entry name (add-entry/revoke/show)")
+    hp.add_argument("token", nargs="?", help="hop token (apply)")
+    hp.add_argument("--name", dest="name_opt", help="entry name for show")
+    hp.add_argument("--ip", help="entry IP to allow on the hop port (add-entry)")
+    hp.add_argument("--apply", action="store_true")
+    hp.set_defaults(func=cmd_hop)
+
+    ad = sub.add_parser(
+        "admin", help="interactive menu (same actions as the subcommands)",
+        formatter_class=formatter,
+        description="Numbered menu, role-aware: clients and routing on the entry,\n"
+                    "entries and hop tokens on the exit. It dispatches back into the CLI.")
+    ad.set_defaults(func=cmd_admin)
 
     su = sub.add_parser(
         "self-update", help="update this tool from the published repository",

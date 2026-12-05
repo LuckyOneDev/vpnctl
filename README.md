@@ -66,6 +66,50 @@ TG_CHAT=...           # your chat id
 NTFY_TOPIC=...        # ntfy.sh topic - reachable from RU, works when the chain is dead
 ```
 
+## Provisioning a node (`init`)
+
+Both nodes can be built from scratch, in this order:
+
+```bash
+# on the EXIT node - prints a hop token
+vpnctl init --role exit --sni nl.better-dice.com --entry-ip <ENTRY_IP> --apply
+
+# on the ENTRY node - paste the token
+vpnctl init --role entry --domain ru.better-dice.com --hop-token '<TOKEN>' --apply
+```
+
+`init` writes: xray binary + `geoip.dat`/`geosite.dat`, a neutral decoy page
+(built into the program - nothing is downloaded), the nginx vhost, the Let's
+Encrypt certificate, the xray config, the service unit, the probe client used by
+the watchdog, sysctls (BBR), and - only if the node has no firewall yet - a
+default-deny nftables ruleset. On the exit the hop port is opened to the entry's
+address only.
+
+Safety properties: dry-run by default (`--apply` to write); refuses to overwrite
+an existing installation without `--force`; aborts if the hostname does not yet
+point at the node (certificates need DNS first); every replaced file is copied to
+`/var/backups/vpnctl/`; nothing is deleted, no SSH settings are touched, no
+`apt upgrade`, no reboot.
+
+Multiple entries are supported: each one gets its own hop credentials.
+
+```bash
+# on the exit
+vpnctl hop list                          # entries and their IDs
+vpnctl hop show --name <entry>            # (re)print that entry's token
+vpnctl hop add-entry <name> --ip <IP> --apply
+vpnctl hop revoke <name> --apply
+
+# on an entry, without a full re-init
+vpnctl hop apply '<TOKEN>' --apply
+```
+
+## Interactive menu
+
+`vpnctl admin` - a numbered, role-aware menu that dispatches back into the same
+subcommands (clients and routing on the entry, entries and hop tokens on the
+exit). No second implementation, no curses, works over any SSH session.
+
 ## Commands
 
 Every mutating command is **dry-run by default**; add `--apply` to commit.

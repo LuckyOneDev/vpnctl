@@ -43,6 +43,7 @@ install_node() {
     local host="$1" role="$2"
     echo "==> $role ($host)"
     scp_to vpnctl "$host" /usr/local/bin/vpnctl
+    scp_to vpnctl_provision.py "$host" /usr/local/bin/vpnctl_provision.py
     scp_to systemd/vpn-watchdog.service "$host" /etc/systemd/system/
     scp_to systemd/vpn-watchdog.timer   "$host" /etc/systemd/system/
     scp_to systemd/geoupdate.service    "$host" /etc/systemd/system/
@@ -52,6 +53,7 @@ install_node() {
     ssh_run "$host" '
         set -e
         chmod 755 /usr/local/bin/vpnctl
+        chmod 644 /usr/local/bin/vpnctl_provision.py
         mkdir -p /var/backups/vpnctl /var/lib/vpnctl
         # keep existing notification settings; create the file only if missing
         if [ ! -f /etc/vpnctl.env ] && [ -f /etc/vpn-watchdog.env ]; then
