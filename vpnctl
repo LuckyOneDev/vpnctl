@@ -521,6 +521,10 @@ def cmd_self_update(args) -> int:
         say(f"download failed: {exc}")
         return 1
 
+    candidate = candidate.replace("\r\n", "\n").replace("\r", "\n")
+    if candidate.split("\n", 1)[0].endswith("\r"):
+        say("downloaded file has a CRLF shebang - refusing")
+        return 1
     new_ver = parse_version(candidate)
     if not new_ver:
         say("downloaded file has no VERSION line - refusing")
