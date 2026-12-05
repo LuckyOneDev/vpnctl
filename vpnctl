@@ -33,7 +33,7 @@ import urllib.parse
 import urllib.request
 import uuid as uuidlib
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 # --- locations (override with env when testing) -------------------------------
 ENTRY_CFG = os.environ.get("VPN_ENTRY_CFG", "/usr/local/etc/xray/config.json")
@@ -52,6 +52,9 @@ GEO_DAT = os.environ.get("VPN_GEO_DAT", "/usr/local/share/xray/geoip.dat")
 GEO_URL = ("https://github.com/runetfreedom/russia-blocked-geoip/"
            "releases/latest/download/geoip.dat")
 GEO_RULE = "geoip:ru-blocked"   # category provided by the dat above
+SELF_URL = os.environ.get(
+    "VPNCTL_URL", "https://raw.githubusercontent.com/LuckyOneDev/vpnctl/master/vpnctl")
+SELF_PATH = os.environ.get("VPNCTL_SELF", "/usr/local/bin/vpnctl")
 
 
 # --- small helpers -----------------------------------------------------------
@@ -193,6 +196,13 @@ def inbound(cfg: dict) -> dict:
 def exit_outbound(cfg: dict) -> dict:
     """Outbound #0 is the chain hop; outbounds[1..] are direct/blackhole."""
     return cfg["outbounds"][0]
+
+
+def parse_version(source: str) -> str:
+    """Extract VERSION = "x.y.z" from a vpnctl source text."""
+    import re as _re
+    m = _re.search(r'^VERSION = "([^"]+)"', source, _re.MULTILINE)
+    return m.group(1) if m else ""
 
 
 def vless_link(cfg: dict, name: str) -> str:
@@ -495,6 +505,82 @@ def cmd_core(args) -> int:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def cmd_self_update(args) -> int:
+    """Update /usr/local/bin/vpnctl from the published repository.
+
+    Never trusts the download blindly: the candidate must parse, must answer
+    --version and --help, and must be able to run `status` afterwards. The
+    previous binary is kept and restored if any of that fails.
+    """
+    target = SELF_PATH
+    say(f"source: {SELF_URL}")
+    try:
+        with urllib.request.urlopen(SELF_URL, timeout=30) as fh:
+            candidate = fh.read().decode("utf-8")
+    except Exception as exc:  # noqa: BLE001
+        say(f"download failed: {exc}")
+        return 1
+
+    new_ver = parse_version(candidate)
+    if not new_ver:
+        say("downloaded file has no VERSION line - refusing")
+        return 1
+    cur_ver = VERSION
+    same = False
+    if os.path.exists(target):
+        with open(target, encoding="utf-8") as fh:
+            same = fh.read() == candidate
+    say(f"installed={cur_ver}  published={new_ver}  {'identical' if same else 'differs'}")
+    if same:
+        say("already up to date")
+        return 0
+    if not args.apply:
+        say("dry-run; re-run with --apply")
+        return 0
+
+    work = tempfile.mkdtemp(prefix="vpnctl-self-")
+    try:
+        staged = os.path.join(work, "vpnctl")
+        with open(staged, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(candidate)
+        os.chmod(staged, 0o755)
+        # 1. syntax
+        check = subprocess.run([sys.executable, "-m", "py_compile", staged],
+                               capture_output=True, text=True)
+        if check.returncode != 0:
+            say(f"candidate does not compile: {check.stderr.strip()[:200]}")
+            return 1
+        # 2. smoke tests
+        for probe in (["--version"], ["--help"]):
+            if subprocess.run([sys.executable, staged, *probe],
+                              capture_output=True, text=True).returncode != 0:
+                say(f"candidate failed: {' '.join(probe)}")
+                return 1
+        say("candidate compiles and answers --version/--help")
+        # 3. swap atomically, keeping the old one
+        old = os.path.join(work, "vpnctl.old")
+        if os.path.exists(target):
+            shutil.copy2(target, old)
+        tmp_target = target + ".new"
+        shutil.copyfile(staged, tmp_target)
+        os.chmod(tmp_target, 0o755)
+        os.replace(tmp_target, target)
+        # 4. post-check: the new binary must be able to inspect this host
+        post = subprocess.run([sys.executable, target, "status"], capture_output=True, text=True)
+        if post.returncode == 0:
+            say(f"installed {new_ver}; status runs cleanly")
+            notify(f"vpnctl updated {cur_ver} -> {new_ver} on {os.uname().nodename}")
+            return 0
+        say("post-install check failed - restoring previous version")
+        if os.path.exists(old):
+            shutil.copy2(old, target)
+            os.chmod(target, 0o755)
+        notify(f"vpnctl self-update rolled back on {os.uname().nodename}")
+        return 1
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def cmd_watch(args) -> int:
     """One health iteration. Exit code 1 = unhealthy. Notifies only on state change."""
     state_file = "/var/lib/vpnctl/state"
@@ -550,6 +636,7 @@ examples
   vpnctl rotate-exit 203.0.113.10 --apply
   vpnctl geo update --apply
   vpnctl core check
+  vpnctl self-update --apply
 """)
     p.add_argument("--version", action="version", version=f"vpnctl {VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
@@ -618,6 +705,17 @@ examples
     core.add_argument("action", choices=["check", "apply", "exit-apply"],
                       help="check | apply | exit-apply (internal)")
     core.set_defaults(func=cmd_core)
+
+    su = sub.add_parser(
+        "self-update", help="update this tool from the published repository",
+        formatter_class=formatter,
+        description="Download the published vpnctl, verify it compiles and answers\n"
+                    "--version/--help, install it atomically and keep the previous\n"
+                    "version for rollback. Source: $VPNCTL_URL, target: $VPNCTL_SELF.",
+        epilog="examples\n  vpnctl self-update            # report installed vs published\n"
+               "  vpnctl self-update --apply    # install, then verify with status\n")
+    su.add_argument("--apply", action="store_true", help="install the downloaded version")
+    su.set_defaults(func=cmd_self_update)
 
     w = sub.add_parser(
         "watch", help="one health iteration (for systemd timer)", formatter_class=formatter,

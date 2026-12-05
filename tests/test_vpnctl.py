@@ -93,6 +93,14 @@ class VpnctlCase(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.v.vless_link(sample_cfg(), "nobody")
 
+    # --- self-update helper ------------------------------------------------
+    def test_parse_version_finds_version_line(self):
+        src = '#!/usr/bin/env python3\n"""doc"""\nVERSION = "1.2.3"\nX = 1\n'
+        self.assertEqual(self.v.parse_version(src), "1.2.3")
+
+    def test_parse_version_returns_empty_when_absent(self):
+        self.assertEqual(self.v.parse_version("print('hello')\n"), "")
+
     # --- env parsing -------------------------------------------------------
     def test_read_env_parses_and_ignores_comments(self):
         env = self.v.read_env()
