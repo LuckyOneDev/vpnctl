@@ -531,38 +531,98 @@ def cmd_watch(args) -> int:
 
 # --- CLI ---------------------------------------------------------------------
 def main(argv: list[str]) -> int:
+    formatter = argparse.RawDescriptionHelpFormatter
     p = argparse.ArgumentParser(
-        prog="vpnctl", description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter)
+        prog="vpnctl", description=__doc__, formatter_class=formatter,
+        epilog="""exit codes
+  0  ok
+  1  check failed / nothing was changed
+  2  change applied but the live verification failed (see the rollback hint)
+
+dry-run
+  Every mutating command (link add/del, rotate-exit, geo update, core apply)
+  prints what it would do and changes nothing unless --apply is given.
+
+examples
+  vpnctl status
+  vpnctl link show lucky-pc
+  vpnctl link add masha --apply
+  vpnctl rotate-exit 203.0.113.10 --apply
+  vpnctl geo update --apply
+  vpnctl core check
+""")
     p.add_argument("--version", action="version", version=f"vpnctl {VERSION}")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
 
-    sub.add_parser("status", help="health summary (read-only)").set_defaults(func=cmd_status)
+    st = sub.add_parser(
+        "status", help="health summary (read-only)", formatter_class=formatter,
+        description="Print site status, probe state, chain egress, hop reachability,\n"
+                    "configured clients and the blocklist rule. Safe to run any time.")
+    st.set_defaults(func=cmd_status)
 
-    lk = sub.add_parser("link", help="manage client links")
-    lk.add_argument("action", choices=["list", "show", "add", "del", "qr"])
-    lk.add_argument("name", nargs="?")
-    lk.add_argument("--apply", action="store_true", help="actually change the config")
+    lk = sub.add_parser(
+        "link", help="manage client links", formatter_class=formatter,
+        description="List clients, print/QR their vless:// link, add or remove a client.\n"
+                    "Links are built from the LIVE config, so sni/sid/path cannot drift.",
+        epilog="""\
+examples
+  vpnctl link list
+  vpnctl link show lucky-pc
+  vpnctl link qr lucky-phone            # scan with the phone, nothing to copy
+  vpnctl link add masha --apply         # prints the new client's link
+  vpnctl link del masha --apply
+""")
+    lk.add_argument("action", choices=["list", "show", "add", "del", "qr"],
+                    help="list | show <name> | qr <name> | add <name> | del <name>")
+    lk.add_argument("name", nargs="?", help="client name (email in the config)")
+    lk.add_argument("--apply", action="store_true",
+                    help="really modify the config (add/del) and restart xray")
     lk.set_defaults(func=cmd_link)
 
-    rt = sub.add_parser("rotate-exit", help="point the chain at another exit node")
-    rt.add_argument("ip")
-    rt.add_argument("--port", type=int, default=24443)
-    rt.add_argument("--sni", default="nl.better-dice.com")
-    rt.add_argument("--apply", action="store_true")
+    rt = sub.add_parser(
+        "rotate-exit", help="point the chain at another exit node", formatter_class=formatter,
+        description="Rewrite the chain's outbound to a different exit node, verify the new\n"
+                    "egress and roll back automatically if it is wrong. Clients are unaffected.",
+        epilog="""\
+examples
+  vpnctl rotate-exit 203.0.113.10                     # dry-run
+  vpnctl rotate-exit 203.0.113.10 --apply
+  vpnctl rotate-exit 203.0.113.10 --port 24443 --sni nl.better-dice.com --apply
+""")
+    rt.add_argument("ip", help="IP of the new exit/gateway node")
+    rt.add_argument("--port", type=int, default=24443,
+                    help="hop port on the exit (default: 24443)")
+    rt.add_argument("--sni", default="nl.better-dice.com",
+                    help="REALITY serverName of the hop (default: nl.better-dice.com)")
+    rt.add_argument("--apply", action="store_true", help="really change and restart")
     rt.set_defaults(func=cmd_rotate_exit)
 
-    geo = sub.add_parser("geo", help="refresh blocklist dat (geoip:ru-blocked)")
-    geo.add_argument("action", choices=["update"])
-    geo.add_argument("--apply", action="store_true")
+    geo = sub.add_parser(
+        "geo", help="refresh blocklist dat (geoip:ru-blocked)", formatter_class=formatter,
+        description="Download the current blocklist dat, validate it with xray -test against\n"
+                    "a throwaway config, install it and restart. The routing config is never\n"
+                    "edited - it references the category by name.",
+        epilog="examples\n  vpnctl geo update            # download + validate only\n"
+               "  vpnctl geo update --apply    # install and verify the chain\n")
+    geo.add_argument("action", choices=["update"], help="update")
+    geo.add_argument("--apply", action="store_true", help="install the new dat (default: validate only)")
     geo.set_defaults(func=cmd_geo)
 
-    core = sub.add_parser("core", help="check/apply Xray-core update on both nodes")
+    core = sub.add_parser(
+        "core", help="check/apply Xray-core update on both nodes", formatter_class=formatter,
+        description="Keep both ends on the same Xray-core version (XHTTP is version-sensitive).\n"
+                    "apply updates the EXIT first; if that fails the entry is left untouched.\n"
+                    "'exit-apply' is internal - it runs on the exit node over ssh.",
+        epilog="examples\n  vpnctl core check     # tells you (and notifies) if a newer core exists\n"
+               "  vpnctl core apply     # exit first, then entry, rollback on failure\n")
     core.add_argument("action", choices=["check", "apply", "exit-apply"],
-                      help="exit-apply is internal (runs on the exit node)")
+                      help="check | apply | exit-apply (internal)")
     core.set_defaults(func=cmd_core)
 
-    w = sub.add_parser("watch", help="one health iteration (for systemd timer)")
+    w = sub.add_parser(
+        "watch", help="one health iteration (for systemd timer)", formatter_class=formatter,
+        description="Run every check once and notify on state change only. Used by\n"
+                    "vpn-watchdog.timer; exit code 1 means unhealthy.")
     w.set_defaults(func=cmd_watch)
 
     args = p.parse_args(argv)
