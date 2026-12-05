@@ -1,0 +1,6 @@
+[Unit]
+Description=VPN chain health check (vpnctl watch)
+After=network-online.target xray.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vpnctl watch

@@ -1,0 +1,6 @@
+[Unit]
+Description=Check for a newer Xray-core (notify only)
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vpnctl core check

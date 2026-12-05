@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily geoip.dat refresh
+[Timer]
+OnCalendar=*-*-* 04:37
+RandomizedDelaySec=1800
+Persistent=true
+[Install]
+WantedBy=timers.target

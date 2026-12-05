@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.bak
+
+# credentials - never commit
+client/links-real.txt
+*.env
+.env
+*.pem
+*.key
+id_ed25519*
+vpnctl.env

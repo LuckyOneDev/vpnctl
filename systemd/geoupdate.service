@@ -1,0 +1,6 @@
+[Unit]
+Description=Refresh geoip.dat (geoip:ru-blocked)
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vpnctl geo update --apply

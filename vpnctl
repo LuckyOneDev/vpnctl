@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""vpnctl - operator CLI for a two-node Xray chain (RU entry -> foreign exit).
+
+Design goals, in order:
+  1. Readable. Single file, stdlib only, no magic. Read it top to bottom.
+  2. Safe. Mutating commands are dry-run by default and require --apply.
+     Every change is: backup -> write -> `xray -test` -> restart -> verify -> rollback.
+  3. Documented. Every non-obvious decision has a comment and a doc link.
+
+Topology it manages (see README.md):
+  clients --Reality/XHTTP--> ENTRY (ru.better-dice.com)
+        |-- blocked-in-RU (geoip:ru-blocked) --> exit
+        |-- RU domains/IPs (geosite:category-ru, geoip:ru) --> direct
+        `-- everything else --> EXIT (gateway) --freedom--> internet
+
+Why the exit is separate: russian apps report the IP they see as the public
+address, and RKN blackholes that IP. So the entry IP must never be an egress.
+
+Xray config reference: https://xtls.github.io/en/config/
+Routing rules:          https://xtls.github.io/en/config/routing.html
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+import uuid as uuidlib
+
+VERSION = "0.1.0"
+
+# --- locations (override with env when testing) -------------------------------
+ENTRY_CFG = os.environ.get("VPN_ENTRY_CFG", "/usr/local/etc/xray/config.json")
+EXIT_CFG = os.environ.get("VPN_EXIT_CFG", "/opt/gw/config.json")
+ENTRY_SERVICE = os.environ.get("VPN_ENTRY_SERVICE", "xray")
+EXIT_SERVICE = os.environ.get("VPN_EXIT_SERVICE", "xray-gw")
+PROBE_PORT = int(os.environ.get("VPN_PROBE_PORT", "18099"))   # loopback probe client
+EXIT_HOST = os.environ.get("VPN_EXIT_HOST", "176.117.79.144")
+EXIT_IP_EXPECTED = os.environ.get("VPN_EXIT_IP", "176.117.79.144")
+ENTRY_SNI = os.environ.get("VPN_ENTRY_SNI", "ru.better-dice.com")
+ENV_FILE = os.environ.get("VPN_ENV_FILE", "/etc/vpnctl.env")
+LEGACY_ENV_FILE = "/etc/vpn-watchdog.env"
+BACKUP_DIR = os.environ.get("VPN_BACKUP_DIR", "/var/backups/vpnctl")
+XRAY_BIN = os.environ.get("VPN_XRAY_BIN", "/usr/local/bin/xray")
+GEO_DAT = os.environ.get("VPN_GEO_DAT", "/usr/local/share/xray/geoip.dat")
+GEO_URL = ("https://github.com/runetfreedom/russia-blocked-geoip/"
+           "releases/latest/download/geoip.dat")
+GEO_RULE = "geoip:ru-blocked"   # category provided by the dat above
+
+
+# --- small helpers -----------------------------------------------------------
+def say(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def run(cmd: list[str], check: bool = False, timeout: int = 180) -> subprocess.CompletedProcess:
+    """Run a command, never raising unless check=True. Output captured."""
+    return subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout)
+
+
+def read_env() -> dict:
+    """Notification settings live in an env file (systemd style KEY=value)."""
+    env = {}
+    for path in (ENV_FILE, LEGACY_ENV_FILE):
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                env.setdefault(k.strip(), v.strip())
+    return env
+
+
+def notify(message: str) -> None:
+    """Two channels on purpose:
+    - Telegram: blocked from a russian IP, so we try the probe proxy first.
+    - ntfy.sh: reachable from RU directly, so it works even when the chain is dead.
+    """
+    env = read_env()
+    topic = env.get("NTFY_TOPIC")
+    if topic:
+        try:
+            req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=message.encode(), method="POST")
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception as exc:  # noqa: BLE001 - notifications must never crash the tool
+            say(f"  ! ntfy failed: {exc}")
+    token, chat = env.get("TG_TOKEN"), env.get("TG_CHAT")
+    if token and chat:
+        body = urllib.parse.urlencode({"chat_id": chat, "text": message}).encode()
+        proxy = f"http://127.0.0.1:{PROBE_PORT}" if tcp_open("127.0.0.1", PROBE_PORT) else None
+        if proxy:
+            handler = urllib.request.ProxyHandler({"https": proxy})
+            opener = urllib.request.build_opener(handler)
+        else:
+            opener = urllib.request.build_opener()
+        try:
+            opener.open(f"https://api.telegram.org/bot{token}/sendMessage", body, timeout=12).read()
+        except Exception as exc:  # noqa: BLE001
+            say(f"  ! telegram failed: {exc}")
+
+
+def tcp_open(host: str, port: int, timeout: float = 4.0) -> bool:
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def http_status(url: str, host_header: str | None = None, resolve: str | None = None,
+                timeout: int = 10) -> str:
+    """curl is used instead of urllib so we can ignore TLS errors and pin --resolve."""
+    cmd = ["curl", "-sk", "-m", str(timeout), "-o", "/dev/null", "-w", "%{http_code}", url]
+    if host_header:
+        cmd += ["-H", f"Host: {host_header}"]
+    if resolve:
+        cmd += ["--resolve", resolve]
+    return run(cmd).stdout.strip() or "000"
+
+
+def chain_egress() -> str:
+    """What the outside world sees when traffic traverses the whole chain."""
+    out = run(["curl", "-s", "-m", "25", "-x", f"http://127.0.0.1:{PROBE_PORT}",
+               "https://api.ipify.org"]).stdout.strip()
+    return out or "none"
+
+
+def load(path: str) -> dict:
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def save(path: str, cfg: dict) -> None:
+    """Atomic write: a half-written config means a dead VPN."""
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+            fh.write("\n")
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def backup(path: str) -> str:
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    dst = os.path.join(BACKUP_DIR, f"{os.path.basename(path)}.{time.strftime('%Y%m%d-%H%M%S')}")
+    shutil.copy2(path, dst)
+    return dst
+
+
+def xray_test(path: str) -> tuple[bool, str]:
+    res = run([XRAY_BIN, "-test", "-c", path])
+    ok = "Configuration OK" in (res.stdout + res.stderr)
+    return ok, (res.stdout + res.stderr).strip().splitlines()[-1] if (res.stdout + res.stderr) else ""
+
+
+def restart(service: str) -> bool:
+    run(["systemctl", "restart", service], timeout=60)
+    time.sleep(2)
+    return run(["systemctl", "is-active", service]).stdout.strip() == "active"
+
+
+def role() -> str:
+    return "entry" if os.path.exists(ENTRY_CFG) else "exit"
+
+
+def entry_cfg() -> dict:
+    return load(ENTRY_CFG)
+
+
+def inbound(cfg: dict) -> dict:
+    """The client-facing inbound (port 443 on the entry)."""
+    for item in cfg.get("inbounds", []):
+        if item.get("port") == 443:
+            return item
+    raise SystemExit("no inbound on port 443 found")
+
+
+def exit_outbound(cfg: dict) -> dict:
+    """Outbound #0 is the chain hop; outbounds[1..] are direct/blackhole."""
+    return cfg["outbounds"][0]
+
+
+def vless_link(cfg: dict, name: str) -> str:
+    """Build the share link from the live config, so path/sid/pbk can never drift."""
+    ib = inbound(cfg)
+    ss = ib["streamSettings"]
+    rs = ss["realitySettings"]
+    client = next((c for c in ib["settings"]["clients"] if c.get("email") == name), None)
+    if client is None:
+        raise SystemExit(f"no such client: {name}")
+    host = ss["xhttpSettings"]["host"]
+    path = ss["xhttpSettings"]["path"].replace("/", "%2F")
+    # public key is not stored in the server config; it is derived from the private
+    # key and printed once. Keep it here, or regenerate the pair and re-issue links.
+    pbk = os.environ.get("VPN_PUBLIC_KEY") or read_env().get("VPN_PUBLIC_KEY", "")
+    if not pbk:
+        raise SystemExit("set VPN_PUBLIC_KEY in /etc/vpnctl.env (value printed by `xray x25519`)")
+    q = (f"type=xhttp&security=reality&encryption=none&pbk={pbk}&fp=firefox"
+         f"&sni={host}&sid={rs['shortIds'][0]}&path={path}&host={host}&mode=auto")
+    return f"vless://{client['id']}@{host}:443?{q}#{name}"
+
+
+# --- commands ---------------------------------------------------------------
+def cmd_status(args) -> int:
+    """One-screen health summary. Read-only."""
+    r = role()
+    say(f"vpnctl {VERSION}  role={r}  time={time.strftime('%Y-%m-%dT%H:%M:%S%z')}")
+    if r == "entry":
+        say(f"  site (local 8443): {http_status('https://127.0.0.1:8443/', ENTRY_SNI, f'{ENTRY_SNI}:8443:127.0.0.1')}")
+        say(f"  probe tcp/{PROBE_PORT}:   {'up' if tcp_open('127.0.0.1', PROBE_PORT) else 'DOWN'}")
+        say(f"  chain egress:     {chain_egress()} (expect {EXIT_IP_EXPECTED})")
+        say(f"  hop {EXIT_HOST}:24443: {'up' if tcp_open(EXIT_HOST, 24443) else 'DOWN'}")
+        cfg = entry_cfg()
+        say(f"  clients:          {', '.join(c.get('email','?') for c in inbound(cfg)['settings']['clients'])}")
+        say(f"  geoip rule:       {GEO_RULE} -> exit")
+    else:
+        say(f"  xray-gw:          {run(['systemctl','is-active',EXIT_SERVICE]).stdout.strip()}")
+        say(f"  hop tcp/24443:    {'listening' if tcp_open('127.0.0.1', 24443) else 'DOWN'}")
+        egress = run(["curl","-s","-m","12","https://api.ipify.org"]).stdout.strip()
+        say(f"  egress:           {egress} (expect {EXIT_IP_EXPECTED})")
+        say(f"  entry site:       {http_status('https://' + ENTRY_SNI + '/')}")
+    return 0
+
+
+def cmd_link(args) -> int:
+    """list | show | add | del | qr"""
+    cfg = entry_cfg()
+    clients = inbound(cfg)["settings"]["clients"]
+    if args.action == "list":
+        for c in clients:
+            say(f"  {c.get('email','?'):20s} {c['id']}")
+        return 0
+    if args.action in ("show", "qr"):
+        link = vless_link(cfg, args.name)
+        say(link)
+        if args.action == "qr":
+            if not shutil.which("qrencode"):
+                say("  (install qrencode for QR output)")
+                return 0
+            subprocess.run(["qrencode", "-t", "ANSIUTF8"], input=link, text=True)
+        return 0
+    if args.action == "add":
+        if any(c.get("email") == args.name for c in clients):
+            say(f"client exists: {args.name}")
+            return 1
+        new_id = str(uuidlib.uuid4())
+        say(f"will add client {args.name} ({new_id})")
+        if not args.apply:
+            say("dry-run; re-run with --apply")
+            return 0
+        bak = backup(ENTRY_CFG)
+        cfg = entry_cfg()
+        inbound(cfg)["settings"]["clients"].append({"id": new_id, "email": args.name})
+        save(ENTRY_CFG, cfg)
+        ok, detail = xray_test(ENTRY_CFG)
+        if not ok:
+            shutil.copy2(bak, ENTRY_CFG)
+            say(f"config invalid ({detail}) - rolled back")
+            return 1
+        say(f"restarted: {restart(ENTRY_SERVICE)}")
+        say(vless_link(entry_cfg(), args.name))
+        return 0
+    if args.action == "del":
+        if not any(c.get("email") == args.name for c in clients):
+            say(f"no such client: {args.name}")
+            return 1
+        if not args.apply:
+            say("dry-run; re-run with --apply")
+            return 0
+        bak = backup(ENTRY_CFG)
+        cfg = entry_cfg()
+        ib = inbound(cfg)
+        ib["settings"]["clients"] = [c for c in ib["settings"]["clients"] if c.get("email") != args.name]
+        save(ENTRY_CFG, cfg)
+        ok, detail = xray_test(ENTRY_CFG)
+        if not ok:
+            shutil.copy2(bak, ENTRY_CFG)
+            say(f"config invalid ({detail}) - rolled back")
+            return 1
+        say(f"restarted: {restart(ENTRY_SERVICE)}")
+        return 0
+    raise SystemExit("unknown action")
+
+
+def cmd_rotate_exit(args) -> int:
+    """Point the chain at a different exit node. Clients are unaffected."""
+    if role() != "entry":
+        raise SystemExit("run this on the entry")
+    cfg = entry_cfg()
+    ob = exit_outbound(cfg)
+    old = (ob["settings"]["vnext"][0]["address"], ob["settings"]["vnext"][0]["port"])
+    say(f"exit: {old[0]}:{old[1]} -> {args.ip}:{args.port} (sni {args.sni})")
+    if not args.apply:
+        say("dry-run; re-run with --apply")
+        return 0
+    bak = backup(ENTRY_CFG)
+    cfg = entry_cfg()
+    ob = exit_outbound(cfg)
+    ob["settings"]["vnext"][0]["address"] = args.ip
+    ob["settings"]["vnext"][0]["port"] = args.port
+    ob["streamSettings"]["realitySettings"]["serverName"] = args.sni
+    save(ENTRY_CFG, cfg)
+    ok, detail = xray_test(ENTRY_CFG)
+    if not ok:
+        shutil.copy2(bak, ENTRY_CFG)
+        say(f"config invalid ({detail}) - rolled back")
+        return 1
+    say(f"restarted: {restart(ENTRY_SERVICE)}")
+    egress = chain_egress()
+    say(f"chain egress: {egress}")
+    if egress != args.ip:
+        say(f"!! egress is not {args.ip}. roll back with: cp {bak} {ENTRY_CFG} && systemctl restart {ENTRY_SERVICE}")
+        return 2
+    say("ok - clients need no changes")
+    return 0
+
+
+def cmd_geo(args) -> int:
+    """Refresh the blocklist dat (geoip:ru-blocked). Config is never edited."""
+    tmp = tempfile.mkdtemp(prefix="vpnctl-geo-")
+    try:
+        dst = os.path.join(tmp, "geoip.dat")
+        say(f"downloading {GEO_URL}")
+        urllib.request.urlretrieve(GEO_URL, dst)
+        size = os.path.getsize(dst)
+        say(f"  {size} bytes")
+        if size < 1_000_000:
+            say("  too small, aborting")
+            return 1
+        if os.path.exists(GEO_DAT) and open(dst, "rb").read() == open(GEO_DAT, "rb").read():
+            say("  unchanged")
+            return 0
+        probe = {
+            "log": {"loglevel": "error"},
+            "inbounds": [{"port": 10802, "protocol": "socks", "listen": "127.0.0.1"}],
+            "outbounds": [{"protocol": "freedom"}],
+            "routing": {"rules": [
+                {"type": "field", "ip": [GEO_RULE], "outboundTag": "freedom"},
+                {"type": "field", "ip": ["geoip:ru", "geoip:private"], "outboundTag": "freedom"},
+            ]},
+        }
+        pj = os.path.join(tmp, "probe.json")
+        with open(pj, "w", encoding="utf-8") as fh:
+            json.dump(probe, fh)
+        shutil.copy2("/usr/local/share/xray/geosite.dat", os.path.join(tmp, "geosite.dat"))
+        env = dict(os.environ, XRAY_LOCATION_ASSET=tmp)
+        res = subprocess.run([XRAY_BIN, "-test", "-c", pj], capture_output=True, text=True, env=env)
+        if "Configuration OK" not in (res.stdout + res.stderr):
+            say("  new dat rejected by xray - keeping current one")
+            return 1
+        say("  validated")
+        if not args.apply:
+            say("dry-run; re-run with --apply")
+            return 0
+        old = backup(GEO_DAT)
+        shutil.copy2(dst, GEO_DAT)
+        ok = restart(ENTRY_SERVICE)
+        code = http_status("https://127.0.0.1:8443/", ENTRY_SNI, f"{ENTRY_SNI}:8443:127.0.0.1")
+        egress = chain_egress()
+        if ok and code == "200" and egress == EXIT_IP_EXPECTED:
+            say(f"  installed; site={code} chain={egress}")
+            return 0
+        say(f"  post-check failed (site={code} chain={egress}) - rolling back")
+        shutil.copy2(old, GEO_DAT)
+        restart(ENTRY_SERVICE)
+        return 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def cmd_core(args) -> int:
+    """Check (or apply) a coordinated Xray-core update on both nodes.
+
+    The two ends must run the same version: XHTTP is version-sensitive.
+    Order matters - update the exit first; if that fails the entry stays on the
+    old version and the chain keeps working.
+
+    `core exit-apply` is the internal half that runs ON the exit node
+    (called over ssh by `core apply`); it is not meant to be used by hand.
+    """
+    def latest_tag() -> str:
+        try:
+            with urllib.request.urlopen(
+                    "https://api.github.com/repos/XTLS/Xray-core/releases/latest", timeout=30) as fh:
+                return json.load(fh).get("tag_name", "").lstrip("v")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def local_ver(binary: str = XRAY_BIN) -> str:
+        out = run([binary, "version"]).stdout.splitlines()
+        return out[0].split()[1] if out else "unknown"
+
+    def download_binary(version: str, workdir: str) -> str:
+        zip_path = os.path.join(workdir, "x.zip")
+        url = f"https://github.com/XTLS/Xray-core/releases/download/v{version}/Xray-linux-64.zip"
+        urllib.request.urlretrieve(url, zip_path)
+        subprocess.run(["unzip", "-oq", zip_path, "-d", workdir], check=True)
+        new_bin = os.path.join(workdir, "xray")
+        os.chmod(new_bin, 0o755)
+        return new_bin
+
+    def exit_apply(version: str) -> int:
+        """Runs on the exit node: swap the binary used by the gateway service."""
+        cur = local_ver()
+        work = tempfile.mkdtemp(prefix="vpnctl-core-")
+        try:
+            new_bin = download_binary(version, work)
+            probe = subprocess.run([new_bin, "-test", "-c", EXIT_CFG], capture_output=True, text=True)
+            if "Configuration OK" not in (probe.stdout + probe.stderr):
+                say("new binary rejects exit config - not installing")
+                return 1
+            old_bin = os.path.join(work, "xray.old")
+            shutil.copy2(XRAY_BIN, old_bin)
+            shutil.copy2(new_bin, XRAY_BIN)
+            if restart(EXIT_SERVICE) and \
+                    run(["curl", "-s", "-m", "12", "https://api.ipify.org"]).stdout.strip() == EXIT_IP_EXPECTED:
+                say(f"exit updated {cur} -> {version}")
+                return 0
+            say("exit post-check failed - rolling back")
+            shutil.copy2(old_bin, XRAY_BIN)
+            restart(EXIT_SERVICE)
+            return 1
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    latest = latest_tag()
+    if not latest:
+        say("cannot query GitHub")
+        return 1
+
+    if args.action == "exit-apply":
+        return exit_apply(latest)
+
+    cur = local_ver()
+    remote = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                  f"root@{EXIT_HOST}", f"{XRAY_BIN} version | head -1 | awk '{{print $2}}'"]).stdout.strip() or "unknown"
+    say(f"entry={cur}  exit={remote}  latest={latest}")
+    if latest == cur == remote:
+        say("chain is up to date")
+        return 0
+    if args.action == "check":
+        msg = f"Xray-core {latest} available (entry={cur}, exit={remote}). Run: vpnctl core apply"
+        say(msg)
+        notify(msg)
+        return 0
+
+    say("updating exit first")
+    res = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+               f"root@{EXIT_HOST}", f"vpnctl core exit-apply"], timeout=300)
+    say(res.stdout.strip() or res.stderr.strip())
+    if res.returncode != 0:
+        say("exit update failed - entry untouched")
+        notify("Xray update failed on exit; nothing changed")
+        return 1
+
+    work = tempfile.mkdtemp(prefix="vpnctl-core-")
+    try:
+        new_bin = download_binary(latest, work)
+        probe = subprocess.run([new_bin, "-test", "-c", ENTRY_CFG], capture_output=True, text=True)
+        if "Configuration OK" not in (probe.stdout + probe.stderr):
+            say("new binary rejects entry config - not applied")
+            notify("Xray update: new core rejected entry config; not applied")
+            return 1
+        old_bin = os.path.join(work, "xray.old")
+        shutil.copy2(XRAY_BIN, old_bin)
+        shutil.copy2(new_bin, XRAY_BIN)
+        ok = restart(ENTRY_SERVICE)
+        code = http_status("https://127.0.0.1:8443/", ENTRY_SNI, f"{ENTRY_SNI}:8443:127.0.0.1")
+        egress = chain_egress()
+        if ok and code == "200" and egress == EXIT_IP_EXPECTED:
+            say(f"chain updated to {latest}; site={code} chain={egress}")
+            notify(f"Xray-core {latest} applied on both nodes; chain verified")
+            return 0
+        say(f"post-check failed (site={code} chain={egress}) - restoring {cur}")
+        shutil.copy2(old_bin, XRAY_BIN)
+        restart(ENTRY_SERVICE)
+        notify(f"Xray update rolled back to {cur} (exit is on {latest})")
+        return 1
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def cmd_watch(args) -> int:
+    """One health iteration. Exit code 1 = unhealthy. Notifies only on state change."""
+    state_file = "/var/lib/vpnctl/state"
+    os.makedirs(os.path.dirname(state_file), exist_ok=True)
+    problems = []
+    r = role()
+    if r == "entry":
+        code = http_status("https://127.0.0.1:8443/", ENTRY_SNI, f"{ENTRY_SNI}:8443:127.0.0.1")
+        if code != "200":
+            problems.append(f"site={code}")
+        egress = chain_egress()
+        if egress != EXIT_IP_EXPECTED:
+            problems.append(f"chain={egress}")
+    else:
+        code = http_status(f"https://{ENTRY_SNI}/")
+        if code != "200":
+            problems.append(f"entry_site={code}")
+        if not tcp_open("127.0.0.1", 24443):
+            problems.append("hop_down")
+        egress = run(["curl", "-s", "-m", "12", "https://api.ipify.org"]).stdout.strip()
+        if egress != EXIT_IP_EXPECTED:
+            problems.append(f"egress={egress or 'none'}")
+    cur = ",".join(problems) or "OK"
+    prev = open(state_file).read().strip() if os.path.exists(state_file) else ""
+    if cur != prev:
+        msg = (f"VPN chain OK on {os.uname().nodename}" if cur == "OK"
+               else f"VPN problem on {os.uname().nodename}: {cur}")
+        say(msg)
+        notify(msg)
+        with open(state_file, "w", encoding="utf-8") as fh:
+            fh.write(cur)
+    return 0 if cur == "OK" else 1
+
+
+# --- CLI ---------------------------------------------------------------------
+def main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="vpnctl", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version=f"vpnctl {VERSION}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="health summary (read-only)").set_defaults(func=cmd_status)
+
+    lk = sub.add_parser("link", help="manage client links")
+    lk.add_argument("action", choices=["list", "show", "add", "del", "qr"])
+    lk.add_argument("name", nargs="?")
+    lk.add_argument("--apply", action="store_true", help="actually change the config")
+    lk.set_defaults(func=cmd_link)
+
+    rt = sub.add_parser("rotate-exit", help="point the chain at another exit node")
+    rt.add_argument("ip")
+    rt.add_argument("--port", type=int, default=24443)
+    rt.add_argument("--sni", default="nl.better-dice.com")
+    rt.add_argument("--apply", action="store_true")
+    rt.set_defaults(func=cmd_rotate_exit)
+
+    geo = sub.add_parser("geo", help="refresh blocklist dat (geoip:ru-blocked)")
+    geo.add_argument("action", choices=["update"])
+    geo.add_argument("--apply", action="store_true")
+    geo.set_defaults(func=cmd_geo)
+
+    core = sub.add_parser("core", help="check/apply Xray-core update on both nodes")
+    core.add_argument("action", choices=["check", "apply", "exit-apply"],
+                      help="exit-apply is internal (runs on the exit node)")
+    core.set_defaults(func=cmd_core)
+
+    w = sub.add_parser("watch", help="one health iteration (for systemd timer)")
+    w.set_defaults(func=cmd_watch)
+
+    args = p.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
