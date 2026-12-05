@@ -33,7 +33,7 @@ import urllib.parse
 import urllib.request
 import uuid as uuidlib
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 # --- locations (override with env when testing) -------------------------------
 ENTRY_CFG = os.environ.get("VPN_ENTRY_CFG", "/usr/local/etc/xray/config.json")
@@ -886,7 +886,15 @@ examples (entry)
     w.set_defaults(func=cmd_watch)
 
     args = p.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except Exception as exc:  # noqa: BLE001
+        # Provisioning signals expected failures with Abort; present those as a
+        # plain message instead of a traceback. Anything else is a real bug.
+        if exc.__class__.__name__ == "Abort":
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        raise
 
 
 if __name__ == "__main__":
