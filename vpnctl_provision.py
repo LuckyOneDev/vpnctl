@@ -430,7 +430,7 @@ def init_entry(args) -> int:
                     f"  point the A record at {me} and re-run (Let's Encrypt needs it).")
 
     say("  [1/9] packages")
-    ensure_packages(["nginx", "certbot", "curl", "unzip", "nftables"], apply)
+    ensure_packages(["nginx", "certbot", "curl", "unzip", "nftables", "qrencode"], apply)
     say("  [2/9] xray binary")
     ensure_xray(apply)
     say("  [3/9] geo data (ru-blocked blocklist + ru categories)")
@@ -590,7 +590,7 @@ def init_exit(args) -> int:
 
 # --- provisioning steps -----------------------------------------------------
 BINARY_FOR = {"nftables": "nft", "certbot": "certbot", "nginx": "nginx",
-              "unzip": "unzip", "curl": "curl"}
+              "unzip": "unzip", "curl": "curl", "qrencode": "qrencode"}
 
 
 def ensure_packages(names: list[str], apply: bool) -> None:

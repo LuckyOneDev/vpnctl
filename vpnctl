@@ -260,7 +260,11 @@ def cmd_link(args) -> int:
         say(link)
         if args.action == "qr":
             if not shutil.which("qrencode"):
-                say("  (install qrencode for QR output)")
+                # convenience: install it once, then carry on
+                say("  qrencode is missing, installing…")
+                run(["apt-get", "install", "-y", "-qq", "qrencode"], timeout=180)
+            if not shutil.which("qrencode"):
+                say("  could not install qrencode; copy the link above instead")
                 return 0
             subprocess.run(["qrencode", "-t", "ANSIUTF8"], input=link, text=True)
         return 0
