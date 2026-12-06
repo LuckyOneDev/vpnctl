@@ -789,6 +789,26 @@ def hop_list(args) -> int:
     return 0
 
 
+
+def nft_input_table() -> str:
+    """Name of the inet table that owns the input chain on this host.
+
+    Fresh nodes get `inet vpnctl` (created by init). Nodes that already had a
+    firewall keep theirs, usually `inet filter` - rules must go there or they
+    silently do nothing.
+    """
+    proc = run(["nft", "list", "tables"], timeout=20)
+    tables = proc.stdout
+    if "inet vpnctl" in tables:
+        return "vpnctl"
+    if "inet filter" in tables:
+        return "filter"
+    for line in tables.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "table" and parts[1] == "inet":
+            return parts[2]
+    return "filter"
+
 def hop_add_entry(args) -> int:
     """Issue credentials for one more entry node and (optionally) allow its IP."""
     st = _exit_state()
@@ -807,11 +827,16 @@ def hop_add_entry(args) -> int:
     token = hop_token(args.name, public_ip(), st["port"], st["sni"],
                       st["public_key"], st["short_id"], client_id)
     if args.ip:
-        say(f"open the hop port for {args.ip}:")
-        say(f"  nft add rule inet vpnctl input ip saddr {args.ip} tcp dport {st['port']} accept")
+        table = nft_input_table()
+        say(f"open the hop port for {args.ip} (table inet {table}):")
+        say(f"  nft add rule inet {table} input ip saddr {args.ip} "
+            f"tcp dport {st['port']} accept")
         if args.apply:
-            run(["nft", "add", "rule", "inet", "vpnctl", "input",
-                 "ip", "saddr", args.ip, "tcp", "dport", str(st["port"]), "accept"])
+            proc = run(["nft", "add", "rule", "inet", table, "input", "ip", "saddr",
+                        args.ip, "tcp", "dport", str(st["port"]), "accept"])
+            if not ok(proc):
+                say(f"    rule NOT added: {proc.stderr.strip()[:200]}")
+                say("    add it by hand and persist it, otherwise the new entry stays blocked")
     say("")
     say(f"  vpnctl init --role entry --domain <DOMAIN> --hop-token {token} --apply")
     return 0
