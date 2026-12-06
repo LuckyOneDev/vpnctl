@@ -439,6 +439,8 @@ def init_entry(args) -> int:
     write(f"{www}/robots.txt", DECOY_ROBOTS, apply=apply)
 
     say("  [5/9] nginx vhost (http only until the certificate exists)")
+    if apply and os.path.islink("/etc/nginx/sites-enabled/default"):
+        os.unlink("/etc/nginx/sites-enabled/default")   # stock page would leak on :80
     vhost_path = f"{NGINX_AVAIL}/vpnctl-{domain}.conf"
     cert_dir = f"/etc/letsencrypt/live/{domain}"
     write(vhost_path, nginx_entry_vhost(domain, cert_dir, www), apply=apply)
