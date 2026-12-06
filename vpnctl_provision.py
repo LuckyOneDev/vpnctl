@@ -685,10 +685,13 @@ def x25519(apply: bool) -> tuple[str, str]:
 
 
 def firewall_present() -> bool:
-    if os.path.exists("/etc/nftables.conf") and os.path.getsize("/etc/nftables.conf") > 0:
-        return True
+    """True only when real filtering exists - an empty template file is not it."""
+    if os.path.exists("/etc/nftables.conf"):
+        with open("/etc/nftables.conf", encoding="utf-8", errors="ignore") as fh:
+            if "policy drop" in fh.read():
+                return True
     proc = run(["nft", "list", "ruleset"], timeout=30)
-    return bool(proc.stdout.strip()) and "table inet vpnctl" not in proc.stdout
+    return "policy drop" in proc.stdout
 
 
 def ensure_firewall(entry_ip: str | None, apply: bool, hop_port: int = HOP_PORT) -> None:
