@@ -253,8 +253,10 @@ def nftables_conf(entry_ip: str | None, hop_port: int = HOP_PORT) -> str:
     Entry: 22/80/443 only.  Exit: 22/80/443 plus the hop port, restricted to the
     entry's address - the hop must never be reachable by scanners.
     """
+    # The hop port exists only on the exit, and only for the entry's address.
+    # The entry has no business accepting it at all.
     hop_rule = (f"\t\tip saddr {entry_ip} tcp dport {hop_port} accept\n"
-                if entry_ip else f"\t\ttcp dport {hop_port} accept\n")
+                if entry_ip else "")
     return f"""#!/usr/sbin/nft -f
 # managed by vpnctl - default deny, only what the chain needs
 flush ruleset

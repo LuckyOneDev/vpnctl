@@ -143,9 +143,11 @@ class NginxAndFirewallTests(unittest.TestCase):
         self.assertIn("policy drop", conf)
         self.assertIn("tcp dport { 22, 80, 443 } accept", conf)
 
-    def test_firewall_without_entry_ip_opens_hop_plainly(self):
+    def test_entry_firewall_has_no_hop_port(self):
+        # the entry never accepts the hop port; only the exit does, and only
+        # from the entry's address
         conf = self.p.nftables_conf(None, 24443)
-        self.assertIn("tcp dport 24443 accept", conf)
+        self.assertNotIn("24443", conf)
         self.assertNotIn("ip saddr", conf)
 
     def test_unit_points_at_the_config(self):
