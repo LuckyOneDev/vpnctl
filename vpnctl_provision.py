@@ -36,6 +36,7 @@ HOP_PORT = 24443            # entry -> exit
 TARGET_PORT = 8443          # nginx on 127.0.0.1 that REALITY steals from
 HOP_SITE_DIR = "/var/www/vpnctl-hop"
 ACME_WEBROOT = "/var/www/html"
+TEMP_CERT_DIR = "/etc/ssl/vpnctl-temp"   # placeholder cert before Let's Encrypt
 NGINX_AVAIL = "/etc/nginx/sites-available"
 NGINX_ENABLED = "/etc/nginx/sites-enabled"
 XRAY_BIN = "/usr/local/bin/xray"
@@ -445,18 +446,20 @@ def init_entry(args) -> int:
         os.unlink("/etc/nginx/sites-enabled/default")   # stock page would leak on :80
     vhost_path = f"{NGINX_AVAIL}/vpnctl-{domain}.conf"
     cert_dir = f"/etc/letsencrypt/live/{domain}"
-    write(vhost_path, nginx_entry_vhost(domain, cert_dir, www), apply=apply)
+    write(vhost_path, nginx_entry_vhost(domain, TEMP_CERT_DIR, www), apply=apply)
     if apply:
         os.makedirs(NGINX_ENABLED, exist_ok=True)
         link = f"{NGINX_ENABLED}/vpnctl-{domain}.conf"
         if not os.path.islink(link):
             os.symlink(vhost_path, link)
-        ensure_temp_cert(cert_dir, domain)   # so nginx can start before LE
+        ensure_temp_cert(TEMP_CERT_DIR, domain)   # nginx must start before LE runs
     nginx_reload(apply)
 
     say("  [6/9] certificate")
     ensure_cert(domain, args.email, apply)
     if apply:
+        # now swap the vhost onto the real certificate
+        write(vhost_path, nginx_entry_vhost(domain, cert_dir, www), apply=apply)
         nginx_reload(apply)
 
     say("  [7/9] keys")
@@ -537,18 +540,19 @@ def init_exit(args) -> int:
     say("  [4/8] nginx vhost")
     cert_dir = f"/etc/letsencrypt/live/{sni}"
     vhost = f"{NGINX_AVAIL}/vpnctl-hop.conf"
-    write(vhost, nginx_hop_vhost(sni, cert_dir, HOP_SITE_DIR), apply=apply)
+    write(vhost, nginx_hop_vhost(sni, TEMP_CERT_DIR, HOP_SITE_DIR), apply=apply)
     if apply:
         os.makedirs(NGINX_ENABLED, exist_ok=True)
         link = f"{NGINX_ENABLED}/vpnctl-hop.conf"
         if not os.path.islink(link):
             os.symlink(vhost, link)
-        ensure_temp_cert(cert_dir, sni)
+        ensure_temp_cert(TEMP_CERT_DIR, sni)
     nginx_reload(apply)
 
     say("  [5/8] certificate")
     ensure_cert(sni, args.email, apply)
     if apply:
+        write(vhost, nginx_hop_vhost(sni, cert_dir, HOP_SITE_DIR), apply=apply)
         nginx_reload(apply)
 
     say("  [6/8] hop credentials")
@@ -585,8 +589,12 @@ def init_exit(args) -> int:
 
 
 # --- provisioning steps -----------------------------------------------------
+BINARY_FOR = {"nftables": "nft", "certbot": "certbot", "nginx": "nginx",
+              "unzip": "unzip", "curl": "curl"}
+
+
 def ensure_packages(names: list[str], apply: bool) -> None:
-    missing = [n for n in names if not shutil.which(n)]
+    missing = [n for n in names if not shutil.which(BINARY_FOR.get(n, n))]
     if not missing:
         say("    all present")
         return
@@ -629,7 +637,7 @@ def ensure_geo_data(apply: bool) -> None:
         if os.path.exists(target) and os.path.getsize(target) > 1_000_000:
             say(f"    {name}: present")
             continue
-        say(f"    would download {name}")
+        say(f"    downloading {name}" if apply else f"    would download {name}")
         if not apply:
             continue
         try:
